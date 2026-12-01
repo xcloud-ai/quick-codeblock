@@ -14,7 +14,7 @@
  *
  * 双语 UI（中文 / 英文），可在设置面板顶部切换界面语言。
  */
-import { App, Editor, Modal, Notice, Plugin, PluginSettingTab, Setting, TextComponent } from "obsidian";
+import { App, Editor, MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, TextComponent } from "obsidian";
 
 interface PluginSettings {
   /** 语言列表：每个语言注册独立命令「插入代码块（语言名）」 */
@@ -59,6 +59,7 @@ const I18N: Record<string, Record<string, string>> = {
     btn_open_hotkey: "打开设置快捷键",
     btn_delete_lang: "删除此语言",
     notice_lang_empty: "请先输入语言名",
+    notice_reading_mode: "请先切换到编辑模式，再插入代码块",
     notice_hotkeys_located: "已打开快捷键设置并定位到「{name}」",
     notice_hotkeys_open_failed: "无法自动打开，请手动进入：设置 → 快捷键",
     // Settings - docs
@@ -94,6 +95,7 @@ const I18N: Record<string, Record<string, string>> = {
     btn_open_hotkey: "Open hotkey settings",
     btn_delete_lang: "Delete this language",
     notice_lang_empty: "Please enter a language name first",
+    notice_reading_mode: "Please switch to editing mode before inserting a code block.",
     notice_hotkeys_located: "Hotkeys settings opened and located '{name}'",
     notice_hotkeys_open_failed: "Cannot open automatically. Please go to: Settings → Hotkeys manually.",
     // Settings - docs
@@ -136,7 +138,7 @@ function openHotkeysSettings(app: App, commandName?: string): boolean {
   }
   if (!opened) {
     try {
-      app.commands.executeCommandById("app:open-settings" as any);
+      (app as any).commands.executeCommandById("app:open-settings");
       opened = true;
     } catch {}
   }
@@ -183,6 +185,8 @@ export default class QuickCodeBlockPlugin extends Plugin {
   legacyHotkeys: LegacyHotkeyBinding[] = [];
   /** 当前会话已注册的语言命令 id（registerCommands 时 diff 清理失效命令） */
   langCommandIds: Set<string> = new Set();
+  /** 待应用的语言改名映射：旧命令 id → 新命令 id（防抖结束后迁移快捷键） */
+  pendingRenames: Map<string, string> = new Map();
   /** 语言名输入防抖定时器 */
   private _langSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -212,12 +216,19 @@ export default class QuickCodeBlockPlugin extends Plugin {
   }
 
   // 语言名输入防抖：停止输入 400ms 后再写盘 + 重注册命令（避免每击键写盘与全量重建）
-  debouncedSaveLangSettings(): void {
+  debouncedSaveLangSettings(renameFrom?: string, renameTo?: string): void {
+    if (renameFrom !== undefined && renameFrom !== renameTo) {
+      const fromId = `insert-codeblock-${renameFrom}`;
+      const toId = renameTo ? `insert-codeblock-${renameTo}` : "";
+      if (renameFrom) this.pendingRenames.set(fromId, toId);
+    }
     if (this._langSaveTimer) clearTimeout(this._langSaveTimer);
     this._langSaveTimer = setTimeout(async () => {
       this._langSaveTimer = null;
       await this.saveSettings();
-      this.registerCommands();
+      const renames = this.pendingRenames;
+      this.pendingRenames = new Map();
+      this.registerCommands(renames);
     }, 400);
   }
 
@@ -228,12 +239,24 @@ export default class QuickCodeBlockPlugin extends Plugin {
     this.saveSettings();
   }
 
-  registerCommands(): void {
+  getEditorForInsert(): Editor | null {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view) return null;
+    if (typeof view.getMode === "function" && view.getMode() === "preview") {
+      new Notice(this.t("notice_reading_mode"), 3000);
+      return null;
+    }
+    return view.editor || null;
+  }
+
+  registerCommands(renameMap?: Map<string, string>): void {
     // 1. 选择语言命令（主入口；未配置语言时插入无语言代码块）
     this.addCommand({
       id: "insert-codeblock-pick",
       name: this.t("cmd_insert_pick"),
-      editorCallback: (editor: Editor) => {
+      callback: () => {
+        const editor = this.getEditorForInsert();
+        if (!editor) return;
         const langs = this.getLanguages();
         if (langs.length === 0) {
           this.insertCodeBlock(editor, "");
@@ -254,19 +277,63 @@ export default class QuickCodeBlockPlugin extends Plugin {
       this.addCommand({
         id,
         name: this.t("cmd_insert_lang", { lang }),
-        editorCallback: (editor: Editor) => this.insertCodeBlock(editor, lang),
+        callback: () => {
+          const editor = this.getEditorForInsert();
+          if (!editor) return;
+          this.insertCodeBlock(editor, lang);
+        },
       });
     }
 
-    // 3. 清理失效语言命令：删除/改名语言后旧命令不再残留在面板与快捷键列表
+    // 3. 清理失效语言命令，并同步处理原生快捷键：
+    //    删除语言 → 清掉绑定；改名 → 把旧绑定迁移到新命令 id，避免“隐身又复活”的孤儿绑定
+    const removedIds: string[] = [];
     if (this.langCommandIds) {
       for (const oldId of this.langCommandIds) {
-        if (!newIds.has(oldId)) {
-          try {
-            (this.app.commands as any).removeCommand(`${PLUGIN_ID}:${oldId}`);
-          } catch (e) {}
-        }
+        if (!newIds.has(oldId)) removedIds.push(oldId);
       }
+    }
+    const hm = (this.app as any).hotkeyManager;
+    let hotkeysChanged = false;
+    for (const oldId of removedIds) {
+      const fullOld = `${PLUGIN_ID}:${oldId}`;
+      try {
+        const binding =
+          hm && typeof hm.getHotkeys === "function" ? hm.getHotkeys(fullOld) : null;
+        if (binding && binding.length > 0 && hm && typeof hm.setHotkeys === "function") {
+          // 解析连续改名：a→b→c 时沿链找到最终命令 id
+          let newId = renameMap ? renameMap.get(oldId) : "";
+          const seen = new Set<string>();
+          while (newId && renameMap && renameMap.has(newId) && !seen.has(newId)) {
+            seen.add(newId);
+            newId = renameMap.get(newId);
+          }
+          if (newId && newIds.has(newId)) {
+            const fullNew = `${PLUGIN_ID}:${newId}`;
+            const existingNew =
+              typeof hm.getHotkeys === "function" ? hm.getHotkeys(fullNew) : null;
+            if (!existingNew || existingNew.length === 0) {
+              hm.setHotkeys(fullNew, binding);
+            }
+          }
+          if (typeof hm.removeHotkeys === "function") {
+            hm.removeHotkeys(fullOld);
+          } else {
+            hm.setHotkeys(fullOld, []);
+          }
+          hotkeysChanged = true;
+        }
+      } catch (e) {
+        console.error(`[quick-codeblock] 清理快捷键失败 ${oldId}:`, e);
+      }
+      try {
+        (this.app as any).commands.removeCommand(fullOld);
+      } catch (e) {}
+    }
+    if (hotkeysChanged && hm && typeof hm.save === "function") {
+      Promise.resolve(hm.save()).catch((e: any) =>
+        console.error("[quick-codeblock] 保存快捷键失败:", e)
+      );
     }
     this.langCommandIds = newIds;
   }
@@ -319,6 +386,87 @@ export default class QuickCodeBlockPlugin extends Plugin {
   // ================================================================
   //  核心：插入代码块
   // ================================================================
+
+  // 查找指定行所在的 fenced code block（返回外层栅栏信息；未闭合时 closed=false）
+  findEnclosingFence(
+    editor: Editor,
+    line: number
+  ): { char: string; len: number; startLine: number; endLine: number; closed: boolean } | null {
+    let open: { char: string; len: number; startLine: number; endLine: number | null } | null = null;
+    const lineCount = editor.lineCount();
+    for (let i = 0; i < lineCount; i++) {
+      const m = editor.getLine(i).match(/^(\s*)(`{3,}|~{3,})(.*)$/);
+      if (!m) continue;
+      const fence = m[2];
+      const info = m[3];
+      if (!open) {
+        // 反引号栅栏的 info string 里不允许再出现反引号
+        if (fence[0] === "`" && info.includes("`")) continue;
+        open = { char: fence[0], len: fence.length, startLine: i, endLine: null };
+      } else if (fence[0] === open.char && fence.length >= open.len && info.trim() === "") {
+        open.endLine = i;
+        if (line >= open.startLine && line <= i) {
+          return {
+            char: open.char,
+            len: open.len,
+            startLine: open.startLine,
+            endLine: i,
+            closed: true,
+          };
+        }
+        open = null;
+      }
+    }
+    if (open && line >= open.startLine) {
+      return {
+        char: open.char,
+        len: open.len,
+        startLine: open.startLine,
+        endLine: lineCount - 1,
+        closed: false,
+      };
+    }
+    return null;
+  }
+
+  // 选区内容里最长的反引号栅栏长度（用于保证外层包裹不被内容里的栅栏提前闭合）
+  maxFenceRun(editor: Editor, fromLine: number, toLine: number): number {
+    let max = 0;
+    const end = Math.min(toLine, editor.lineCount() - 1);
+    for (let i = fromLine; i <= end; i++) {
+      const m = editor.getLine(i).match(/^\s*(`{3,})/);
+      if (m) max = Math.max(max, m[1].length);
+    }
+    return max;
+  }
+
+  buildFence(lang: string, body: string, fenceLen: number): string {
+    const fence = "`".repeat(fenceLen);
+    return fence + lang + "\n" + body + "\n" + fence;
+  }
+
+  // 在指定代码块的闭合栅栏之后插入新代码块（块内无法真正嵌套渲染，只能放到外层块之后）
+  insertAfterFence(
+    editor: Editor,
+    fence: { char: string; len: number; endLine: number; closed: boolean },
+    lang: string,
+    body: string
+  ): void {
+    const fenceLen = Math.max(3, fence.len + 1);
+    const block = this.buildFence(lang, body == null ? "" : body, fenceLen);
+    const endLine = fence.endLine;
+    const endText = editor.getLine(endLine) || "";
+    let prefix = "\n\n";
+    // 光标所在块尚未闭合：先补一个闭合栅栏，避免新块被吞进外层
+    if (!fence.closed) {
+      prefix = "\n" + fence.char.repeat(fence.len) + "\n\n";
+    }
+    // 行号：闭合行 +1 空行 +2 新栅栏 +3 新块内容（未闭合时整体 +1）
+    const cursorLine = endLine + (fence.closed ? 3 : 4);
+    editor.replaceRange(prefix + block + "\n", { line: endLine, ch: endText.length });
+    editor.setCursor({ line: cursorLine, ch: 0 });
+  }
+
   insertCodeBlock(editor: Editor, lang: string): void {
     const selection = editor.getSelection();
 
@@ -327,12 +475,39 @@ export default class QuickCodeBlockPlugin extends Plugin {
       // 选区起点同行前有内容 / 终点同行后有内容时补 \n，避免代码栅栏嵌进段落中间导致渲染破损
       const from = editor.getCursor("from");
       const to = editor.getCursor("to");
-      const beforeText = editor.getLine(from.line).substring(0, from.ch);
-      const afterText = editor.getLine(to.line).substring(to.ch);
+      const enclosing = this.findEnclosingFence(editor, from.line);
       // 选区终点恰在行首：尾部 \n 只是行分隔符（由包裹重新提供），去掉一个防块内双空行
       let body = selection;
       if (to.ch === 0 && body.endsWith("\n")) body = body.slice(0, -1);
-      let block = "```" + lang + "\n" + body + "\n```";
+
+      if (enclosing) {
+        // 选区位于代码块内：就地再包一层栅栏会破坏外层结构，改为把选中内容移动到外层块之后
+        const fenceLen = Math.max(
+          3,
+          enclosing.len + 1,
+          this.maxFenceRun(editor, from.line, to.line) + 1
+        );
+        editor.replaceSelection("");
+        // 删除后行号可能变化，重新定位外层块
+        const after = this.findEnclosingFence(editor, from.line);
+        if (after) {
+          this.insertAfterFence(editor, after, lang, body);
+        } else {
+          // 外层结构已被选区破坏，退化为在原位置包裹
+          let block = this.buildFence(lang, body, fenceLen);
+          if (editor.getLine(from.line).substring(0, from.ch).trim() !== "") {
+            block = "\n" + block;
+          }
+          editor.replaceRange(block, { line: from.line, ch: from.ch });
+        }
+        return;
+      }
+
+      // 不在代码块内：按选区内容的最大栅栏 +1 选择外层栅栏，避免被内部栅栏提前闭合
+      const fenceLen = Math.max(3, this.maxFenceRun(editor, from.line, to.line) + 1);
+      const beforeText = editor.getLine(from.line).substring(0, from.ch);
+      const afterText = editor.getLine(to.line).substring(to.ch);
+      let block = this.buildFence(lang, body, fenceLen);
       if (beforeText.trim() !== "") block = "\n" + block;
       if (afterText.trim() !== "") block = block + "\n";
       editor.replaceSelection(block);
@@ -340,11 +515,18 @@ export default class QuickCodeBlockPlugin extends Plugin {
     }
 
     const cursor = editor.getCursor();
+    const enclosing = this.findEnclosingFence(editor, cursor.line);
+    if (enclosing) {
+      // 光标在代码块内：新块插入到外层块之后，保证新块可渲染且不打乱外层内容
+      this.insertAfterFence(editor, enclosing, lang, "");
+      return;
+    }
+
     const line = editor.getLine(cursor.line);
     const beforeCursor = line.substring(0, cursor.ch);
     const afterCursor = line.substring(cursor.ch);
 
-    let block = "```" + lang + "\n\n```";
+    let block = this.buildFence(lang, "", 3);
     if (beforeCursor.trim() !== "") block = "\n" + block;
     if (afterCursor.trim() !== "") block = block + "\n";
 
@@ -572,10 +754,11 @@ class CodeBlockSettingTab extends PluginSettingTab {
         .setValue(plugin.settings.langs[index] || "");
       text.inputEl.addClass("qcb-lang-input");
       text.onChange(async (value) => {
+        const prev = (plugin.settings.langs[index] || "").trim();
         const v = value.trim();
         plugin.settings.langs[index] = v;
-        // 防抖写盘；停止输入后统一重注册（空值不注册，diff 同时清掉对应旧命令）
-        plugin.debouncedSaveLangSettings();
+        // 防抖写盘；停止输入后统一重注册（空值不注册，diff 同时清掉对应旧命令与快捷键）
+        plugin.debouncedSaveLangSettings(prev, v);
       });
     });
 

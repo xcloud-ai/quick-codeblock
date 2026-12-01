@@ -17,6 +17,9 @@ Quickly insert Markdown code blocks with automatic cursor positioning. Wrap sele
 - **语言选择弹窗**：「插入代码块（选择语言）」命令弹出列表点选，未配置语言时插入无语言代码块
 - **系统原生快捷键**：设置面板一键「打开设置快捷键」，自动定位到系统快捷键设置页对应命令，冲突由系统原生提示
 - **智能换行**：光标前后有内容时自动处理换行，不会粘连到已有文字
+- **代码块内安全插入**：光标已在代码块内时，新块自动放到外层块之后，不会破坏原有代码块
+- **快捷键清理与迁移**：删除语言会同步清除原生快捷键；语言改名时快捷键自动迁移到新命令
+- **阅读模式提示**：阅读视图下触发命令会提示先切到编辑模式，不再静默无反应
 
 ### Features
 
@@ -26,6 +29,9 @@ Quickly insert Markdown code blocks with automatic cursor positioning. Wrap sele
 - Language picker modal for easy selection (falls back to a plain code block when no language is configured)
 - Native hotkey settings integration: one click to open and locate the command; conflicts are flagged by Obsidian itself
 - Smart line break handling
+- Safe insertion inside an existing code block: the new block is placed after the outer block instead of breaking it
+- Hotkey cleanup and migration: deleting a language clears its native hotkey; renaming moves the binding to the new command
+- Reading-mode hint: triggering the command in reading view prompts you to switch to edit mode
 
 ## 安装
 
